@@ -1235,6 +1235,12 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	for k := range s.systemFreeAtLoad {
 		delete(s.systemFreeAtLoad, k)
 	}
+	if s.output != nil {
+		clear(s.output.buffers)
+		s.output.kvCache = ""
+		s.output.pending = nil
+		s.output.discardLine = false
+	}
 	if s.status != nil {
 		s.status.SetLastError("")
 	}
@@ -2949,11 +2955,15 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
 //	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
-	inner   io.Writer
-	runner  *llamaServerRunner
-	buffers map[memoryBufferKey]memoryBuffer
-	kvCache string
+	inner       io.Writer
+	runner      *llamaServerRunner
+	buffers     map[memoryBufferKey]memoryBuffer
+	kvCache     string
+	pending     []byte
+	discardLine bool
 }
+
+const maxMemoryLogLine = 64 * 1024
 
 type memoryBufferKey struct {
 	component string
@@ -3022,53 +3032,79 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			w.runner.memoryMu.Lock()
 			defer w.runner.memoryMu.Unlock()
 
-			if match := deviceFreeRegex.FindSubmatch(b); match != nil {
-				devName := string(match[1])
-				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
-				}
-			}
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-				}
-			}
-			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-				if err == nil && overflowing > 0 {
-					w.runner.gpuLayerOverflow += int(overflowing)
-				}
-			}
-			for _, line := range bytes.Split(b, []byte("\n")) {
-				if match := kvCacheKindRegex.FindSubmatch(line); match != nil {
-					w.kvCache = string(match[1])
-				}
-				for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
-					backendName := string(match[2])
-					component := string(match[1])
-					kind := string(match[3])
-					if component == "llama_kv_cache" && kind == "KV" && w.kvCache != "" {
-						component += ":" + w.kvCache
-					}
-					if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-						if w.buffers == nil {
-							w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			for data := b; len(data) > 0; {
+				end := bytes.IndexByte(data, '\n')
+				if end < 0 {
+					if !w.discardLine {
+						if len(data) > maxMemoryLogLine-len(w.pending) {
+							w.pending = nil
+							w.discardLine = true
+						} else {
+							w.pending = append(w.pending, data...)
 						}
-						w.buffers[memoryBufferKey{
-							component: component,
-							backend:   backendName,
-							kind:      kind,
-						}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-						w.updateRunnerMemoryLocked()
 					}
+					break
 				}
+
+				line := data[:end+1]
+				if !w.discardLine && len(line) <= maxMemoryLogLine-len(w.pending) {
+					if len(w.pending) > 0 {
+						line = append(w.pending, line...)
+					}
+					w.parseMemoryLineLocked(line)
+				}
+				w.pending = w.pending[:0]
+				w.discardLine = false
+				data = data[end+1:]
 			}
 		}()
 	}
 	return w.inner.Write(b)
+}
+
+func (writer *memoryParsingWriter) parseMemoryLineLocked(line []byte) {
+	if match := deviceFreeRegex.FindSubmatch(line); match != nil {
+		devName := string(match[1])
+		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+			writer.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+		}
+	}
+	for _, match := range offloadedLayersRegex.FindAllSubmatch(line, -1) {
+		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+		total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+		if loadedErr == nil && totalErr == nil {
+			writer.runner.gpuLayers = loaded
+			writer.runner.totalLayers = total
+		}
+	}
+	for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(line, -1) {
+		overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
+		if err == nil && overflowing > 0 {
+			writer.runner.gpuLayerOverflow += int(overflowing)
+		}
+	}
+	if match := kvCacheKindRegex.FindSubmatch(line); match != nil {
+		writer.kvCache = string(match[1])
+	}
+	for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
+		backendName := string(match[2])
+		component := string(match[1])
+		kind := string(match[3])
+		if component == "llama_kv_cache" && kind == "KV" && writer.kvCache != "" {
+			component += ":" + writer.kvCache
+		}
+		if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+			if writer.buffers == nil {
+				writer.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			writer.buffers[memoryBufferKey{
+				component: component,
+				backend:   backendName,
+				kind:      kind,
+			}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			writer.updateRunnerMemoryLocked()
+		}
+	}
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {

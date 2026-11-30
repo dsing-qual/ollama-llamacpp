@@ -3274,6 +3274,203 @@ func TestMemoryParsingWriter(t *testing.T) {
 	}
 }
 
+func TestMemoryParsingWriterChunkBoundaries(test *testing.T) {
+	output := strings.Join([]string{
+		"using device GPUOpenCL (Adreno) (unknown id) - 1000 MiB free\r\n",
+		"using device CUDA0 (NVIDIA) (0000:01:00.0) - 2000 MiB free\n",
+		"load_tensors: OpenCL model buffer size = 100.00 MiB\n",
+		"load_tensors: CPU model buffer size = 50.00 MiB\n",
+		"load_tensors: CUDA0 model buffer size = 20.00 MiB\n",
+		"llama_kv_cache_iswa: creating non-SWA KV cache, size = 2048 cells\n",
+		"llama_kv_cache: OpenCL KV buffer size = 12.00 MiB\n",
+		"llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells\r\n",
+		"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n",
+		"sched_reserve: OpenCL compute buffer size = 4.00 MiB\n",
+		"load_tensors: offloaded 36/36 layers to GPU\n",
+		"common_params_fit_impl: - CUDA0: 36 layers (2 overflowing)\n",
+	}, "")
+	check := func(test *testing.T, chunks []string) {
+		test.Helper()
+		runner := &llamaServerRunner{
+			vramByDevice:     make(map[string]uint64),
+			systemFreeAtLoad: make(map[string]uint64),
+		}
+		var forwarded bytes.Buffer
+		writer := &memoryParsingWriter{inner: &forwarded, runner: runner}
+		offset := 0
+		for _, chunk := range chunks {
+			written, err := writer.Write([]byte(chunk))
+			if err != nil || written != len(chunk) {
+				test.Fatalf("Write = (%d, %v), want (%d, nil)", written, err, len(chunk))
+			}
+			offset += len(chunk)
+			if forwarded.String() != output[:offset] {
+				test.Fatal("output was not forwarded immediately and unchanged")
+			}
+		}
+		if runner.memGPU != 1495*1024*1024/10 || runner.memTotal != 1995*1024*1024/10 {
+			test.Fatalf("GPU/total = %d/%d, want 156762112/209190912", runner.memGPU, runner.memTotal)
+		}
+		if runner.vramByDevice["GPUOpenCL"] != 1295*1024*1024/10 || runner.vramByDevice["CUDA0"] != 20*1024*1024 {
+			test.Fatalf("unexpected per-device memory: %v", runner.vramByDevice)
+		}
+		if runner.systemFreeAtLoad["GPUOpenCL"] != 1000*1024*1024 || runner.systemFreeAtLoad["CUDA0"] != 2000*1024*1024 {
+			test.Fatalf("unexpected free memory: %v", runner.systemFreeAtLoad)
+		}
+		if runner.gpuLayers != 36 || runner.totalLayers != 36 || runner.gpuLayerOverflow != 2 {
+			test.Fatalf("layers = %d/%d, overflow = %d", runner.gpuLayers, runner.totalLayers, runner.gpuLayerOverflow)
+		}
+	}
+	test.Run("combined", func(test *testing.T) {
+		check(test, []string{output})
+	})
+	test.Run("every_split", func(test *testing.T) {
+		for split := 0; split <= len(output); split++ {
+			test.Run(fmt.Sprintf("%d", split), func(test *testing.T) {
+				check(test, []string{output[:split], output[split:]})
+			})
+		}
+	})
+	test.Run("one_byte", func(test *testing.T) {
+		check(test, strings.Split(output, ""))
+	})
+}
+
+func TestMemoryParsingWriterPartialLine(test *testing.T) {
+	runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+	var forwarded bytes.Buffer
+	writer := &memoryParsingWriter{inner: &forwarded, runner: runner}
+	line := "load_tensors: OpenCL model buffer size = 100.00 MiB"
+	for _, chunk := range []string{line, ""} {
+		if _, err := writer.Write([]byte(chunk)); err != nil {
+			test.Fatal(err)
+		}
+		if runner.memTotal != 0 {
+			test.Fatal("unterminated line was counted")
+		}
+	}
+	if forwarded.String() != line {
+		test.Fatal("unterminated output was delayed or changed")
+	}
+	if _, err := writer.Write([]byte("\n")); err != nil {
+		test.Fatal(err)
+	}
+	if runner.memGPU != 100*1024*1024 {
+		test.Fatalf("GPU memory = %d, want 104857600", runner.memGPU)
+	}
+}
+
+func TestMemoryParsingWriterLineLimit(test *testing.T) {
+	const limit = 64 * 1024
+	allocation := "load_tensors: OpenCL model buffer size = 100.00 MiB\n"
+	recovery := "sched_reserve: OpenCL compute buffer size = 4.00 MiB\n"
+	for _, length := range []int{limit - 1, limit, limit + 1, 2 * limit} {
+		for _, chunkSize := range []int{1, 4096, 3 * limit} {
+			test.Run(fmt.Sprintf("length_%d_chunk_%d", length, chunkSize), func(test *testing.T) {
+				output := strings.Repeat(" ", length-len(allocation)) + allocation + recovery
+				runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+				var forwarded bytes.Buffer
+				writer := &memoryParsingWriter{inner: &forwarded, runner: runner}
+				for offset := 0; offset < len(output); offset += chunkSize {
+					if _, err := writer.Write([]byte(output[offset:min(offset+chunkSize, len(output))])); err != nil {
+						test.Fatal(err)
+					}
+					if len(writer.pending) > limit {
+						test.Fatalf("retained %d bytes, limit %d", len(writer.pending), limit)
+					}
+				}
+				expected := uint64(4 * 1024 * 1024)
+				if length <= limit {
+					expected += 100 * 1024 * 1024
+				}
+				if runner.memGPU != expected {
+					test.Fatalf("GPU memory = %d, want %d", runner.memGPU, expected)
+				}
+				if forwarded.String() != output {
+					test.Fatal("oversized output was truncated or changed")
+				}
+			})
+		}
+	}
+}
+
+type memoryParsingTestWriter func([]byte) (int, error)
+
+func (writer memoryParsingTestWriter) Write(data []byte) (int, error) {
+	return writer(data)
+}
+
+func TestMemoryParsingWriterForwardingError(test *testing.T) {
+	expectedError := errors.New("output failure")
+	for _, runner := range []*llamaServerRunner{nil, {}} {
+		writer := &memoryParsingWriter{
+			runner: runner,
+			inner: memoryParsingTestWriter(func(data []byte) (int, error) {
+				if string(data) != "partial output" {
+					test.Fatalf("forwarded %q, want partial output", data)
+				}
+				return 3, expectedError
+			}),
+		}
+		written, err := writer.Write([]byte("partial output"))
+		if written != 3 || err != expectedError {
+			test.Fatalf("Write = (%d, %v), want (3, %v)", written, err, expectedError)
+		}
+	}
+}
+
+func TestMemoryParsingWriterResetLoadAccounting(test *testing.T) {
+	for _, pending := range []string{"", "load_tensors: OpenCL model buffer size = ", strings.Repeat("x", 64*1024+1)} {
+		test.Run(fmt.Sprintf("pending_%d", len(pending)), func(test *testing.T) {
+			runner := &llamaServerRunner{
+				vramByDevice:     make(map[string]uint64),
+				systemFreeAtLoad: make(map[string]uint64),
+				status:           NewStatusWriter(io.Discard),
+			}
+			writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			runner.output = writer
+			initial := "using device GPUOpenCL (Adreno) (unknown id) - 1000 MiB free\n" +
+				"load_tensors: OpenCL model buffer size = 100.00 MiB\n" +
+				"llama_kv_cache_iswa: creating SWA KV cache, size = 768 cells\n" +
+				"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n" +
+				"load_tensors: offloaded 36/36 layers to GPU\n" +
+				"common_params_fit_impl: - GPUOpenCL: 36 layers (2 overflowing)\n" + pending
+			if _, err := writer.Write([]byte(initial)); err != nil {
+				test.Fatal(err)
+			}
+			runner.status.SetLastError("old load failure")
+			runner.resetLoadAccounting()
+			if runner.memTotal != 0 || runner.memGPU != 0 || runner.gpuLayers != 0 || runner.gpuLayerOverflow != 0 ||
+				len(runner.vramByDevice) != 0 || len(runner.systemFreeAtLoad) != 0 || runner.status.LastError() != "" {
+				test.Fatal("derived load accounting was not reset")
+			}
+			if _, err := writer.Write([]byte("load_tensors: CPU model buffer size = 100.00 MiB\n")); err != nil {
+				test.Fatal(err)
+			}
+			if runner.memTotal != 100*1024*1024 || runner.memGPU != 0 {
+				test.Fatalf("after retry: total/GPU = %d/%d, want 104857600/0", runner.memTotal, runner.memGPU)
+			}
+			if _, err := writer.Write([]byte("llama_kv_cache: CPU KV buffer size = 5.00 MiB\n")); err != nil {
+				test.Fatal(err)
+			}
+			if _, exists := writer.buffers[memoryBufferKey{component: "llama_kv_cache", backend: "CPU", kind: "KV"}]; !exists {
+				test.Fatal("retry retained a cache kind from the previous process")
+			}
+			runner.resetLoadAccounting()
+			if _, err := writer.Write([]byte("load_tensors: CPU model buffer size = 50.00 MiB\n")); err != nil {
+				test.Fatal(err)
+			}
+			if runner.memTotal != 50*1024*1024 || runner.memGPU != 0 {
+				test.Fatalf("second retry: total/GPU = %d/%d, want 52428800/0", runner.memTotal, runner.memGPU)
+			}
+		})
+	}
+	test.Run("without_writer", func(test *testing.T) {
+		runner := &llamaServerRunner{}
+		runner.resetLoadAccounting()
+	})
+}
+
 func TestMemoryParsingWriterRecordsOutputActivityWithoutNewline(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
