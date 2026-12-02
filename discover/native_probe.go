@@ -244,6 +244,8 @@ func normalizeNativeProbeLibrary(library string) string {
 		return "ROCm"
 	case "vulkan":
 		return "Vulkan"
+	case "opencl":
+		return "OpenCL"
 	case "metal":
 		return "Metal"
 	default:

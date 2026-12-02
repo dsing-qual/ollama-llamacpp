@@ -41,6 +41,51 @@ func TestGGMLBackendDevPropsLayout(t *testing.T) {
 	}
 }
 
+func TestParseLlamaServerDevicesUsesNativeOpenCLMetadata(t *testing.T) {
+	output := "Available devices:\n  GPUOpenCL: Qualcomm(R) Adreno(TM) X1-85 GPU (16162 MiB, 15138 MiB free)\n"
+	devices := parseLlamaServerDevicesWithNative(output, "", []string{"/lib/ollama"}, []nativeProbeDevice{{
+		Library:             "opencl",
+		Index:               0,
+		IndexMatchesBackend: true,
+		Integrated:          true,
+		IntegratedKnown:     true,
+	}})
+	if len(devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(devices))
+	}
+	device := devices[0]
+	if device.Library != "OpenCL" || device.ID != "0" || device.Name != "GPUOpenCL" {
+		t.Fatalf("unexpected device: %#v", device)
+	}
+	if !device.Integrated {
+		t.Fatal("native integrated metadata was not preserved")
+	}
+	if device.TotalMemory != 16162*1024*1024 || device.FreeMemory != 15138*1024*1024 {
+		t.Fatalf("unexpected memory: total=%d free=%d", device.TotalMemory, device.FreeMemory)
+	}
+}
+
+func TestParseLlamaServerDevicesNativeOnlyOpenCL(t *testing.T) {
+	nativeDevice := nativeProbeDevice{
+		Library:             "OpenCL",
+		Index:               0,
+		IndexMatchesBackend: true,
+		Name:                "GPUOpenCL",
+		Description:         "Qualcomm(R) Adreno(TM) X1-85 GPU",
+		TotalMemory:         16000 * 1024 * 1024,
+		FreeMemory:          15000 * 1024 * 1024,
+	}
+	devices := parseLlamaServerDevicesWithNative("", "", []string{"/lib/ollama"}, []nativeProbeDevice{nativeDevice})
+	if len(devices) != 1 || devices[0].Library != "OpenCL" || devices[0].Name != nativeDevice.Name ||
+		devices[0].FreeMemory != nativeDevice.FreeMemory {
+		t.Fatalf("unexpected native-only devices: %#v", devices)
+	}
+	nativeDevice.IndexMatchesBackend = false
+	if devices := parseLlamaServerDevicesWithNative("", "", nil, []nativeProbeDevice{nativeDevice}); len(devices) != 0 {
+		t.Fatalf("unreliable native index produced devices: %#v", devices)
+	}
+}
+
 func TestParseLlamaServerDevicesUsesNativeCUDAComputeCapability(t *testing.T) {
 	output := `system_info: n_threads = 4 | CUDA : ARCHS = 750,800 |
 Available devices:

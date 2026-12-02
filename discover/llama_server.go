@@ -364,6 +364,28 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		deviceIndex++
 	}
 
+	if len(devices) == 0 {
+		for _, nativeDevice := range nativeDevices {
+			if normalizeNativeProbeLibrary(nativeDevice.Library) != "OpenCL" ||
+				!nativeDevice.IndexMatchesBackend || nativeDevice.Name == "" || nativeDevice.TotalMemory == 0 {
+				continue
+			}
+			devices = append(devices, ml.DeviceInfo{
+				DeviceID: ml.DeviceID{
+					ID:      strconv.Itoa(nativeDevice.Index),
+					Library: "OpenCL",
+				},
+				Name:        nativeDevice.Name,
+				Description: nativeDevice.Description,
+				TotalMemory: nativeDevice.TotalMemory,
+				FreeMemory:  nativeDevice.FreeMemory,
+				Integrated:  nativeDevice.Integrated,
+				PCIID:       nativeDevice.DeviceID,
+				LibraryPath: libDirs,
+			})
+		}
+	}
+
 	return refineLlamaServerDevices(devices, libDirs)
 }
 
@@ -472,6 +494,8 @@ func inferLibrary(name, description string) string {
 		return "Metal"
 	case strings.Contains(combined, "vulkan"):
 		return "Vulkan"
+	case strings.Contains(combined, "opencl"):
+		return "OpenCL"
 	default:
 		return description
 	}
