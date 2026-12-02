@@ -3695,6 +3695,69 @@ func TestVRAMByGPU(t *testing.T) {
 	}
 }
 
+func TestOpenCLMemoryAccounting(t *testing.T) {
+	deviceID := ml.DeviceID{ID: "0", Library: "OpenCL"}
+	runner := &llamaServerRunner{
+		vramByDevice: make(map[string]uint64),
+		gpus: []ml.DeviceInfo{{
+			DeviceID:    deviceID,
+			Name:        "GPUOpenCL",
+			TotalMemory: 16000 * 1024 * 1024,
+			FreeMemory:  15000 * 1024 * 1024,
+		}},
+	}
+	writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, line := range []string{
+		"load_tensors: OpenCL model buffer size = 1400.00 MiB\n",
+		"load_tensors: CPU model buffer size = 1600.00 MiB\n",
+		"llama_kv_cache: OpenCL KV buffer size = 25.00 MiB\n",
+		"sched_reserve: OpenCL compute buffer size = 30.00 MiB\n",
+		"sched_reserve: CPU compute buffer size = 10.00 MiB\n",
+	} {
+		if _, err := writer.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	used := uint64(1455 * 1024 * 1024)
+	if got := runner.VRAMByGPU(deviceID); got != used {
+		t.Fatalf("VRAMByGPU = %d, want %d", got, used)
+	}
+	devices := runner.GetDeviceInfos(t.Context())
+	if len(devices) != 1 || devices[0].FreeMemory != 16000*1024*1024-used {
+		t.Fatalf("unexpected device memory: %#v", devices)
+	}
+	total, vram := runner.MemorySize()
+	if total != (1455+1610)*1024*1024 || vram != used {
+		t.Fatalf("MemorySize = (%d, %d), want (%d, %d)", total, vram, (1455+1610)*1024*1024, used)
+	}
+}
+
+func TestOpenCLMemoryAccountingSeparateKVCaches(t *testing.T) {
+	for _, combined := range []bool{false, true} {
+		runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+		writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+		lines := []string{
+			"llama_kv_cache_iswa: creating non-SWA KV cache, size = 2048 cells\n",
+			"llama_kv_cache: OpenCL KV buffer size = 12.00 MiB\n",
+			"llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells\n",
+			"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n",
+		}
+		if combined {
+			lines = []string{strings.Join(lines, "")}
+		}
+		for repeat := 0; repeat < 2; repeat++ {
+			for _, line := range lines {
+				if _, err := writer.Write([]byte(line)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := runner.vramByDevice["GPUOpenCL"]; got != 255*1024*1024/10 {
+				t.Fatalf("combined=%v repeat=%d: KV memory = %d, want %d", combined, repeat, got, 255*1024*1024/10)
+			}
+		}
+	}
+}
+
 func TestGetDeviceInfos(t *testing.T) {
 	runner := &llamaServerRunner{
 		vramByDevice: map[string]uint64{

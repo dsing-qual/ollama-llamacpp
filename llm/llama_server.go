@@ -2952,6 +2952,7 @@ type memoryParsingWriter struct {
 	inner   io.Writer
 	runner  *llamaServerRunner
 	buffers map[memoryBufferKey]memoryBuffer
+	kvCache string
 }
 
 type memoryBufferKey struct {
@@ -2978,6 +2979,7 @@ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+	kvCacheKindRegex          = regexp.MustCompile(`llama_kv_cache_iswa:\s+creating\s+(non-SWA|SWA)\s+KV cache`)
 )
 
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
@@ -3000,8 +3002,12 @@ func isGPUBuffer(name string) bool {
 func deviceName(backendName string) string {
 	for _, suffix := range []string{"_Mapped", "_REPACK", "_Private"} {
 		if strings.HasSuffix(backendName, suffix) {
-			return strings.TrimSuffix(backendName, suffix)
+			backendName = strings.TrimSuffix(backendName, suffix)
+			break
 		}
+	}
+	if backendName == "OpenCL" {
+		return "GPUOpenCL"
 	}
 	return backendName
 }
@@ -3036,18 +3042,28 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 					w.runner.gpuLayerOverflow += int(overflowing)
 				}
 			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			for _, line := range bytes.Split(b, []byte("\n")) {
+				if match := kvCacheKindRegex.FindSubmatch(line); match != nil {
+					w.kvCache = string(match[1])
+				}
+				for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
+					backendName := string(match[2])
+					component := string(match[1])
+					kind := string(match[3])
+					if component == "llama_kv_cache" && kind == "KV" && w.kvCache != "" {
+						component += ":" + w.kvCache
 					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
+					if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+						if w.buffers == nil {
+							w.buffers = make(map[memoryBufferKey]memoryBuffer)
+						}
+						w.buffers[memoryBufferKey{
+							component: component,
+							backend:   backendName,
+							kind:      kind,
+						}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+						w.updateRunnerMemoryLocked()
+					}
 				}
 			}
 		}()
