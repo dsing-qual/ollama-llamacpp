@@ -476,6 +476,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
 	}
 
+	params = appendDeviceArgs(params, launch.opts, launch.gpus)
 	params = appendMainGPUArgs(params, launch.opts)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
@@ -724,6 +725,18 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 		return append(params, "--load-mode", "none")
 	}
 
+	return params
+}
+
+// appendDeviceArgs keeps llama-server on the selected Adreno backend when Vulkan is also available.
+func appendDeviceArgs(params []string, opts api.Options, gpus []ml.DeviceInfo) []string {
+	if opts.NumGPU == 0 || len(gpus) != 1 || os.Getenv("LLAMA_ARG_DEVICE") != "" {
+		return params
+	}
+	gpu := gpus[0]
+	if gpu.IsAdrenoOpenCL() && gpu.Name != "" {
+		return append(params, "--device", gpu.Name)
+	}
 	return params
 }
 
@@ -1234,6 +1247,13 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	}
 	for k := range s.systemFreeAtLoad {
 		delete(s.systemFreeAtLoad, k)
+	}
+	// The writer is reused across load attempts; discard state from the failed child.
+	if s.output != nil {
+		clear(s.output.buffers)
+		s.output.kvCache = ""
+		s.output.pending = nil
+		s.output.discardLine = false
 	}
 	if s.status != nil {
 		s.status.SetLastError("")
@@ -2949,10 +2969,15 @@ func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
 //	init_rotation:         CUDA0 rotation buffer size =    23.04 MiB
 //	main: CUDA0 h_nextn buffer size =    32.00 MiB  (b12257: emitted as h_nextn_dev_alloc: MTL0 ... = 16.01 MiB)
 type memoryParsingWriter struct {
-	inner   io.Writer
-	runner  *llamaServerRunner
-	buffers map[memoryBufferKey]memoryBuffer
+	inner       io.Writer
+	runner      *llamaServerRunner
+	buffers     map[memoryBufferKey]memoryBuffer
+	kvCache     string
+	pending     []byte
+	discardLine bool
 }
+
+const maxMemoryLogLine = 64 * 1024
 
 type memoryBufferKey struct {
 	component string
@@ -2978,6 +3003,7 @@ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+	kvCacheKindRegex          = regexp.MustCompile(`llama_kv_cache_iswa:\s+creating\s+(non-SWA|SWA)\s+KV cache`)
 )
 
 // isGPUBuffer returns true if the backend buffer name represents GPU memory.
@@ -3000,8 +3026,13 @@ func isGPUBuffer(name string) bool {
 func deviceName(backendName string) string {
 	for _, suffix := range []string{"_Mapped", "_REPACK", "_Private"} {
 		if strings.HasSuffix(backendName, suffix) {
-			return strings.TrimSuffix(backendName, suffix)
+			backendName = strings.TrimSuffix(backendName, suffix)
+			break
 		}
+	}
+	if backendName == "OpenCL" {
+		// OpenCL allocation logs use a buffer label instead of the discovery device name.
+		return "GPUOpenCL"
 	}
 	return backendName
 }
@@ -3016,43 +3047,84 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 			w.runner.memoryMu.Lock()
 			defer w.runner.memoryMu.Unlock()
 
-			if match := deviceFreeRegex.FindSubmatch(b); match != nil {
-				devName := string(match[1])
-				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
-					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
-				}
-			}
-			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
-				loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
-				total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
-				if loadedErr == nil && totalErr == nil {
-					w.runner.gpuLayers = loaded
-					w.runner.totalLayers = total
-				}
-			}
-			for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(b, -1) {
-				overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
-				if err == nil && overflowing > 0 {
-					w.runner.gpuLayerOverflow += int(overflowing)
-				}
-			}
-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
-				backendName := string(match[2])
-				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
-					if w.buffers == nil {
-						w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			// Pipe writes can split log lines; parse only complete lines and bound the retained prefix.
+			for data := b; len(data) > 0; {
+				end := bytes.IndexByte(data, '\n')
+				if end < 0 {
+					if !w.discardLine {
+						if len(data) > maxMemoryLogLine-len(w.pending) {
+							// Discard through the next newline so the tail cannot look like a new allocation.
+							w.pending = nil
+							w.discardLine = true
+						} else {
+							w.pending = append(w.pending, data...)
+						}
 					}
-					w.buffers[memoryBufferKey{
-						component: string(match[1]),
-						backend:   backendName,
-						kind:      string(match[3]),
-					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
-					w.updateRunnerMemoryLocked()
+					break
 				}
+
+				line := data[:end+1]
+				if !w.discardLine && len(line) <= maxMemoryLogLine-len(w.pending) {
+					if len(w.pending) > 0 {
+						line = append(w.pending, line...)
+					}
+					w.parseMemoryLineLocked(line)
+				}
+				w.pending = w.pending[:0]
+				w.discardLine = false
+				data = data[end+1:]
 			}
 		}()
 	}
+	// Forward the original bytes without waiting for a complete accounting line.
 	return w.inner.Write(b)
+}
+
+func (w *memoryParsingWriter) parseMemoryLineLocked(line []byte) {
+	if match := deviceFreeRegex.FindSubmatch(line); match != nil {
+		devName := string(match[1])
+		if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
+			w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+		}
+	}
+	for _, match := range offloadedLayersRegex.FindAllSubmatch(line, -1) {
+		loaded, loadedErr := strconv.ParseUint(string(match[1]), 10, 64)
+		total, totalErr := strconv.ParseUint(string(match[2]), 10, 64)
+		if loadedErr == nil && totalErr == nil {
+			w.runner.gpuLayers = loaded
+			w.runner.totalLayers = total
+		}
+	}
+	for _, match := range fitOverflowingLayersRegex.FindAllSubmatch(line, -1) {
+		overflowing, err := strconv.ParseUint(string(match[1]), 10, 64)
+		if err == nil && overflowing > 0 {
+			w.runner.gpuLayerOverflow += int(overflowing)
+		}
+	}
+	if match := kvCacheKindRegex.FindSubmatch(line); match != nil {
+		w.kvCache = string(match[1])
+	}
+	for _, match := range bufferSizeRegex.FindAllSubmatch(line, -1) {
+		backendName := string(match[2])
+		component := string(match[1])
+		kind := string(match[3])
+		if component == "llama_kv_cache" && kind == "KV" && w.kvCache != "" {
+			// SWA and non-SWA caches share a log component but own separate allocations.
+			component += ":" + w.kvCache
+		}
+		if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
+			if w.buffers == nil {
+				w.buffers = make(map[memoryBufferKey]memoryBuffer)
+			}
+			// Replace repeated fit/load reports for the same allocation instead of summing them.
+			w.buffers[memoryBufferKey{
+				component: component,
+				backend:   backendName,
+				kind:      kind,
+			}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
+			w.updateRunnerMemoryLocked()
+		}
+	}
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
@@ -3096,8 +3168,8 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	defer s.memoryMu.RUnlock()
 
 	// Map DeviceID to the log device name used by llama-server.
-	// Discovery stores the device name (e.g., "CUDA0", "ROCm0", "MTL0") from
-	// --list-devices stdout, which matches the buffer log prefix.
+	// Discovery supplies the device name (e.g., "CUDA0", "ROCm0", "GPUOpenCL");
+	// deviceName normalizes buffer log labels to the same key.
 	for _, gpu := range s.gpus {
 		if gpu.DeviceID == id {
 			return s.vramByDevice[gpu.Name]

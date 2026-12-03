@@ -175,6 +175,39 @@ func TestDeviceCompareVulkanDuplicates(t *testing.T) {
 	}
 }
 
+func TestAdrenoOpenCLPreference(t *testing.T) {
+	opencl := DeviceInfo{
+		DeviceID:    DeviceID{Library: "OpenCL", ID: "0"},
+		Name:        "GPUOpenCL",
+		Description: "Qualcomm(R) Adreno(TM) X1-85 GPU",
+		TotalMemory: 16 * 1024 * 1024 * 1024,
+	}
+	vulkan := opencl
+	vulkan.Library = "Vulkan"
+	vulkan.Name = "Vulkan0"
+	for _, pair := range [][2]DeviceInfo{{opencl, vulkan}, {vulkan, opencl}} {
+		if got := pair[0].Compare(pair[1]); got != DuplicateDevice {
+			t.Fatalf("Compare(%s, %s) = %v, want DuplicateDevice", pair[0].Library, pair[1].Library, got)
+		}
+		selected := pair[1]
+		if pair[0].PreferredLibrary(pair[1]) {
+			selected = pair[0]
+		}
+		if selected.Library != "OpenCL" {
+			t.Fatalf("selected %s, want OpenCL", selected.Library)
+		}
+	}
+
+	vulkan.Description = "Intel UHD Graphics"
+	if got := opencl.Compare(vulkan); got != UniqueDevice {
+		t.Fatalf("different GPUs compared as %v, want UniqueDevice", got)
+	}
+	opencl.Description = vulkan.Description
+	if opencl.PreferredLibrary(vulkan) {
+		t.Fatal("unexpected OpenCL preference for a non-Adreno GPU")
+	}
+}
+
 func TestFlashAttentionSupported(t *testing.T) {
 	tests := []struct {
 		name string

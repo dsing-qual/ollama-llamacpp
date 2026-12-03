@@ -2114,6 +2114,40 @@ func TestAppendFlashAttentionArgs(t *testing.T) {
 	}
 }
 
+func TestAppendDeviceArgs(t *testing.T) {
+	adreno := []ml.DeviceInfo{{
+		DeviceID:    ml.DeviceID{Library: "OpenCL", ID: "0"},
+		Name:        "GPUOpenCL",
+		Description: "Adreno(TM) X1-85 GPU",
+	}}
+	cpuOnly := api.DefaultOptions()
+	cpuOnly.NumGPU = 0
+	for _, tt := range []struct {
+		name string
+		opts api.Options
+		gpus []ml.DeviceInfo
+		env  string
+		want []string
+	}{
+		{name: "default Adreno", opts: api.DefaultOptions(), gpus: adreno, want: []string{"base", "--device", "GPUOpenCL"}},
+		{name: "explicit CPU", opts: cpuOnly, gpus: adreno, want: []string{"base"}},
+		{name: "native device override", opts: api.DefaultOptions(), gpus: adreno, env: "Vulkan0", want: []string{"base"}},
+		{name: "no GPU", opts: api.DefaultOptions(), want: []string{"base"}},
+		{name: "multiple GPUs", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{adreno[0], adreno[0]}, want: []string{"base"}},
+		{name: "unnamed Adreno", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "OpenCL"}, Description: "Adreno"}}, want: []string{"base"}},
+		{name: "other backend", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Name: "CUDA0"}}, want: []string{"base"}},
+		{name: "other OpenCL GPU", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "OpenCL"}, Name: "GPUOpenCL", Description: "Intel UHD Graphics"}}, want: []string{"base"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LLAMA_ARG_DEVICE", tt.env)
+			got := appendDeviceArgs([]string{"base"}, tt.opts, tt.gpus)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendDeviceArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendMainGPUArgs(t *testing.T) {
 	tests := []struct {
 		name string
@@ -3274,6 +3308,148 @@ func TestMemoryParsingWriter(t *testing.T) {
 	}
 }
 
+func TestMemoryParsingWriterChunkBoundaries(t *testing.T) {
+	output := strings.Join([]string{
+		"using device GPUOpenCL (Adreno) (unknown id) - 1000 MiB free\r\n",
+		"using device CUDA0 (NVIDIA) (0000:01:00.0) - 2000 MiB free\n",
+		"load_tensors: OpenCL model buffer size = 100.00 MiB\n",
+		"load_tensors: CPU model buffer size = 50.00 MiB\n",
+		"load_tensors: CUDA0 model buffer size = 20.00 MiB\n",
+		"llama_kv_cache_iswa: creating non-SWA KV cache, size = 2048 cells\n",
+		"llama_kv_cache: OpenCL KV buffer size = 12.00 MiB\n",
+		"llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells\r\n",
+		"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n",
+		"sched_reserve: OpenCL compute buffer size = 4.00 MiB\n",
+		"load_tensors: offloaded 36/36 layers to GPU\n",
+		"common_params_fit_impl: - CUDA0: 36 layers (2 overflowing)\n",
+		"sched_reserve: OpenCL compute buffer size = 8.00 MiB",
+	}, "")
+	for _, tt := range []struct {
+		name      string
+		chunkSize int
+	}{
+		{name: "combined", chunkSize: len(output)},
+		{name: "one byte", chunkSize: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &llamaServerRunner{
+				vramByDevice:     make(map[string]uint64),
+				systemFreeAtLoad: make(map[string]uint64),
+			}
+			var forwarded bytes.Buffer
+			writer := &memoryParsingWriter{inner: &forwarded, runner: runner}
+			for offset := 0; offset < len(output); offset += tt.chunkSize {
+				end := min(offset+tt.chunkSize, len(output))
+				chunk := output[offset:end]
+				written, err := writer.Write([]byte(chunk))
+				if err != nil || written != len(chunk) {
+					t.Fatalf("Write = (%d, %v), want (%d, nil)", written, err, len(chunk))
+				}
+				if forwarded.String() != output[:end] {
+					t.Fatal("output was not forwarded immediately and unchanged")
+				}
+			}
+			if runner.memGPU != 1495*1024*1024/10 || runner.memTotal != 1995*1024*1024/10 {
+				t.Fatalf("GPU/total = %d/%d, want 156762112/209190912", runner.memGPU, runner.memTotal)
+			}
+			if runner.vramByDevice["GPUOpenCL"] != 1295*1024*1024/10 || runner.vramByDevice["CUDA0"] != 20*1024*1024 {
+				t.Fatalf("unexpected per-device memory: %v", runner.vramByDevice)
+			}
+			if runner.systemFreeAtLoad["GPUOpenCL"] != 1000*1024*1024 || runner.systemFreeAtLoad["CUDA0"] != 2000*1024*1024 {
+				t.Fatalf("unexpected free memory: %v", runner.systemFreeAtLoad)
+			}
+			if runner.gpuLayers != 36 || runner.totalLayers != 36 || runner.gpuLayerOverflow != 2 {
+				t.Fatalf("layers = %d/%d, overflow = %d", runner.gpuLayers, runner.totalLayers, runner.gpuLayerOverflow)
+			}
+			if _, err := writer.Write([]byte("\n")); err != nil {
+				t.Fatal(err)
+			}
+			if runner.memGPU != 1535*1024*1024/10 || forwarded.String() != output+"\n" {
+				t.Fatal("pending allocation was not completed and forwarded")
+			}
+		})
+	}
+}
+
+func TestMemoryParsingWriterLineLimit(t *testing.T) {
+	const limit = 64 * 1024
+	allocation := "load_tensors: OpenCL model buffer size = 100.00 MiB\n"
+	recovery := "sched_reserve: OpenCL compute buffer size = 4.00 MiB\n"
+	for _, length := range []int{limit, limit + 1} {
+		for _, chunkSize := range []int{17, 2 * limit} {
+			t.Run(fmt.Sprintf("length_%d_chunk_%d", length, chunkSize), func(t *testing.T) {
+				output := strings.Repeat(" ", length-len(allocation)) + allocation + recovery
+				runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+				var forwarded bytes.Buffer
+				writer := &memoryParsingWriter{inner: &forwarded, runner: runner}
+				for offset := 0; offset < len(output); offset += chunkSize {
+					if _, err := writer.Write([]byte(output[offset:min(offset+chunkSize, len(output))])); err != nil {
+						t.Fatal(err)
+					}
+					if len(writer.pending) > limit {
+						t.Fatalf("retained %d bytes, limit %d", len(writer.pending), limit)
+					}
+				}
+				expected := uint64(4 * 1024 * 1024)
+				if length <= limit {
+					expected += 100 * 1024 * 1024
+				}
+				if runner.memGPU != expected {
+					t.Fatalf("GPU memory = %d, want %d", runner.memGPU, expected)
+				}
+				if forwarded.String() != output {
+					t.Fatal("oversized output was truncated or changed")
+				}
+			})
+		}
+	}
+}
+
+func TestMemoryParsingWriterResetLoadAccounting(t *testing.T) {
+	for _, pending := range []string{"", "load_tensors: OpenCL model buffer size = ", strings.Repeat("x", 64*1024+1)} {
+		t.Run(fmt.Sprintf("pending_%d", len(pending)), func(t *testing.T) {
+			runner := &llamaServerRunner{
+				vramByDevice:     make(map[string]uint64),
+				systemFreeAtLoad: make(map[string]uint64),
+				status:           NewStatusWriter(io.Discard),
+			}
+			writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			runner.output = writer
+			initial := "using device GPUOpenCL (Adreno) (unknown id) - 1000 MiB free\n" +
+				"load_tensors: OpenCL model buffer size = 100.00 MiB\n" +
+				"llama_kv_cache_iswa: creating SWA KV cache, size = 768 cells\n" +
+				"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n" +
+				"load_tensors: offloaded 36/36 layers to GPU\n" +
+				"common_params_fit_impl: - GPUOpenCL: 36 layers (2 overflowing)\n" + pending
+			if _, err := writer.Write([]byte(initial)); err != nil {
+				t.Fatal(err)
+			}
+			runner.status.SetLastError("old load failure")
+			runner.resetLoadAccounting()
+			if runner.memTotal != 0 || runner.memGPU != 0 || runner.gpuLayers != 0 || runner.gpuLayerOverflow != 0 ||
+				len(runner.vramByDevice) != 0 || len(runner.systemFreeAtLoad) != 0 || runner.status.LastError() != "" {
+				t.Fatal("derived load accounting was not reset")
+			}
+			if _, err := writer.Write([]byte("load_tensors: CPU model buffer size = 100.00 MiB\n")); err != nil {
+				t.Fatal(err)
+			}
+			if runner.memTotal != 100*1024*1024 || runner.memGPU != 0 {
+				t.Fatalf("after retry: total/GPU = %d/%d, want 104857600/0", runner.memTotal, runner.memGPU)
+			}
+			if _, err := writer.Write([]byte("llama_kv_cache: CPU KV buffer size = 5.00 MiB\n")); err != nil {
+				t.Fatal(err)
+			}
+			if _, exists := writer.buffers[memoryBufferKey{component: "llama_kv_cache", backend: "CPU", kind: "KV"}]; !exists {
+				t.Fatal("retry retained a cache kind from the previous process")
+			}
+		})
+	}
+	t.Run("without_writer", func(t *testing.T) {
+		runner := &llamaServerRunner{}
+		runner.resetLoadAccounting()
+	})
+}
+
 func TestMemoryParsingWriterRecordsOutputActivityWithoutNewline(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
@@ -3692,6 +3868,69 @@ func TestVRAMByGPU(t *testing.T) {
 	gotUnknown := runner.VRAMByGPU(ml.DeviceID{ID: "9", Library: "CUDA"})
 	if gotUnknown != 0 {
 		t.Errorf("VRAMByGPU(unknown) = %d, want 0", gotUnknown)
+	}
+}
+
+func TestOpenCLMemoryAccounting(t *testing.T) {
+	deviceID := ml.DeviceID{ID: "0", Library: "OpenCL"}
+	runner := &llamaServerRunner{
+		vramByDevice: make(map[string]uint64),
+		gpus: []ml.DeviceInfo{{
+			DeviceID:    deviceID,
+			Name:        "GPUOpenCL",
+			TotalMemory: 16000 * 1024 * 1024,
+			FreeMemory:  15000 * 1024 * 1024,
+		}},
+	}
+	writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+	for _, line := range []string{
+		"load_tensors: OpenCL model buffer size = 1400.00 MiB\n",
+		"load_tensors: CPU model buffer size = 1600.00 MiB\n",
+		"llama_kv_cache: OpenCL KV buffer size = 25.00 MiB\n",
+		"sched_reserve: OpenCL compute buffer size = 30.00 MiB\n",
+		"sched_reserve: CPU compute buffer size = 10.00 MiB\n",
+	} {
+		if _, err := writer.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	used := uint64(1455 * 1024 * 1024)
+	if got := runner.VRAMByGPU(deviceID); got != used {
+		t.Fatalf("VRAMByGPU = %d, want %d", got, used)
+	}
+	devices := runner.GetDeviceInfos(t.Context())
+	if len(devices) != 1 || devices[0].FreeMemory != 16000*1024*1024-used {
+		t.Fatalf("unexpected device memory: %#v", devices)
+	}
+	total, vram := runner.MemorySize()
+	if total != (1455+1610)*1024*1024 || vram != used {
+		t.Fatalf("MemorySize = (%d, %d), want (%d, %d)", total, vram, (1455+1610)*1024*1024, used)
+	}
+}
+
+func TestOpenCLMemoryAccountingSeparateKVCaches(t *testing.T) {
+	for _, combined := range []bool{false, true} {
+		runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+		writer := &memoryParsingWriter{inner: io.Discard, runner: runner}
+		lines := []string{
+			"llama_kv_cache_iswa: creating non-SWA KV cache, size = 2048 cells\n",
+			"llama_kv_cache: OpenCL KV buffer size = 12.00 MiB\n",
+			"llama_kv_cache_iswa: creating     SWA KV cache, size = 768 cells\n",
+			"llama_kv_cache: OpenCL KV buffer size = 13.50 MiB\n",
+		}
+		if combined {
+			lines = []string{strings.Join(lines, "")}
+		}
+		for repeat := 0; repeat < 2; repeat++ {
+			for _, line := range lines {
+				if _, err := writer.Write([]byte(line)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := runner.vramByDevice["GPUOpenCL"]; got != 255*1024*1024/10 {
+				t.Fatalf("combined=%v repeat=%d: KV memory = %d, want %d", combined, repeat, got, 255*1024*1024/10)
+			}
+		}
 	}
 }
 

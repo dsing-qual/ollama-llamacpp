@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -21,6 +22,18 @@ import (
 // keeps stdout reserved for JSON and lets GGML's default logger write to
 // stderr; the parent captures that stderr for trace/debug diagnostics.
 const nativeProbeTimeout = 15 * time.Second
+
+func nativeProbeTimeoutFor(libDirs []string) time.Duration {
+	if runtime.GOOS == "windows" {
+		for _, dir := range libDirs {
+			if info, err := os.Stat(filepath.Join(dir, "ggml-opencl.dll")); err == nil && !info.IsDir() {
+				// OpenCL driver initialization can exceed the default probe timeout.
+				return 90 * time.Second
+			}
+		}
+	}
+	return nativeProbeTimeout
+}
 
 type nativeProbeDevice struct {
 	Library string `json:"library"`
@@ -76,7 +89,7 @@ func discoverNativeDevices(ctx context.Context, llamaServer string, libDirs []st
 		return nil, "", err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, nativeProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, nativeProbeTimeoutFor(libDirs))
 	defer cancel()
 
 	args := []string{"gpu-discover"}
@@ -244,6 +257,8 @@ func normalizeNativeProbeLibrary(library string) string {
 		return "ROCm"
 	case "vulkan":
 		return "Vulkan"
+	case "opencl":
+		return "OpenCL"
 	case "metal":
 		return "Metal"
 	default:

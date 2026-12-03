@@ -189,6 +189,31 @@ func TestFilterIntegratedGPUs(t *testing.T) {
 	})
 }
 
+func TestFilterIntegratedAdrenoOpenCL(t *testing.T) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		t.Skip("Apple Silicon admits all integrated GPUs")
+	}
+	devices := []ml.DeviceInfo{
+		{DeviceID: ml.DeviceID{Library: "OpenCL", ID: "0"}, Description: "Qualcomm(R) Adreno(TM) X1-85 GPU", Integrated: true},
+		{DeviceID: ml.DeviceID{Library: "OpenCL", ID: "1"}, Description: "Intel UHD Graphics", Integrated: true},
+	}
+	for _, tt := range []struct {
+		name string
+		env  string
+		want []ml.DeviceID
+	}{
+		{name: "default", want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}}},
+		{name: "explicit disable", env: "false"},
+		{name: "explicit enable", env: "true", want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}, {Library: "OpenCL", ID: "1"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_IGPU_ENABLE", tt.env)
+			got := filterIntegratedGPUs(append([]ml.DeviceInfo{}, devices...))
+			assertDeviceIDs(t, got, tt.want)
+		})
+	}
+}
+
 func assertDeviceIDs(t *testing.T, got []ml.DeviceInfo, want []ml.DeviceID) {
 	t.Helper()
 	if len(got) != len(want) {

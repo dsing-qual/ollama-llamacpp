@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/ml"
@@ -364,6 +366,33 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		deviceIndex++
 	}
 
+	// OpenCL may be absent from --list-devices even when native probing succeeds.
+	requested := envconfig.LLMLibrary()
+	// Match bootstrap discovery: MLX requests do not restrict llama.cpp's fallback backends.
+	allowNativeOpenCL := requested == "" || requested == "opencl" || strings.HasPrefix(requested, "mlx_")
+	if allowNativeOpenCL && !slices.ContainsFunc(devices, func(device ml.DeviceInfo) bool { return device.Library == "OpenCL" }) {
+		for _, nativeDevice := range nativeDevices {
+			// Without text discovery, require a backend-compatible index, device name, and memory budget.
+			if normalizeNativeProbeLibrary(nativeDevice.Library) != "OpenCL" ||
+				!nativeDevice.IndexMatchesBackend || nativeDevice.Name == "" || nativeDevice.TotalMemory == 0 {
+				continue
+			}
+			devices = append(devices, ml.DeviceInfo{
+				DeviceID: ml.DeviceID{
+					ID:      strconv.Itoa(nativeDevice.Index),
+					Library: "OpenCL",
+				},
+				Name:        nativeDevice.Name,
+				Description: nativeDevice.Description,
+				TotalMemory: nativeDevice.TotalMemory,
+				FreeMemory:  nativeDevice.FreeMemory,
+				Integrated:  nativeDevice.Integrated,
+				PCIID:       nativeDevice.DeviceID,
+				LibraryPath: libDirs,
+			})
+		}
+	}
+
 	return refineLlamaServerDevices(devices, libDirs)
 }
 
@@ -472,6 +501,8 @@ func inferLibrary(name, description string) string {
 		return "Metal"
 	case strings.Contains(combined, "vulkan"):
 		return "Vulkan"
+	case strings.Contains(combined, "opencl"):
+		return "OpenCL"
 	default:
 		return description
 	}

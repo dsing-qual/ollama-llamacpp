@@ -41,6 +41,86 @@ func TestGGMLBackendDevPropsLayout(t *testing.T) {
 	}
 }
 
+func TestParseLlamaServerDevicesUsesNativeOpenCLMetadata(t *testing.T) {
+	t.Setenv("OLLAMA_LLM_LIBRARY", "")
+	output := "Available devices:\n  GPUOpenCL: Qualcomm(R) Adreno(TM) X1-85 GPU (16162 MiB, 15138 MiB free)\n"
+	devices := parseLlamaServerDevicesWithNative(output, "", []string{"/lib/ollama"}, []nativeProbeDevice{{
+		Library:             "opencl",
+		Index:               0,
+		IndexMatchesBackend: true,
+		Integrated:          true,
+		IntegratedKnown:     true,
+	}})
+	if len(devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(devices))
+	}
+	device := devices[0]
+	if device.Library != "OpenCL" || device.ID != "0" || device.Name != "GPUOpenCL" {
+		t.Fatalf("unexpected device: %#v", device)
+	}
+	if !device.Integrated {
+		t.Fatal("native integrated metadata was not preserved")
+	}
+	if device.TotalMemory != 16162*1024*1024 || device.FreeMemory != 15138*1024*1024 {
+		t.Fatalf("unexpected memory: total=%d free=%d", device.TotalMemory, device.FreeMemory)
+	}
+}
+
+func TestParseLlamaServerDevicesNativeOpenCL(t *testing.T) {
+	nativeDevice := nativeProbeDevice{
+		Library:             "OpenCL",
+		Index:               0,
+		IndexMatchesBackend: true,
+		Name:                "GPUOpenCL",
+		Description:         "Qualcomm(R) Adreno(TM) X1-85 GPU",
+		TotalMemory:         16000 * 1024 * 1024,
+		FreeMemory:          15000 * 1024 * 1024,
+		Integrated:          true,
+	}
+	vulkanOutput := "Available devices:\n  Vulkan0: Qualcomm(R) Adreno(TM) X1-85 GPU (16000 MiB, 15000 MiB free)\n"
+	openclOutput := "  GPUOpenCL: Qualcomm(R) Adreno(TM) X1-85 GPU (16000 MiB, 15000 MiB free)\n"
+	for _, tt := range []struct {
+		name      string
+		output    string
+		requested string
+		want      []ml.DeviceID
+	}{
+		{name: "native only", want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}}},
+		{name: "native OpenCL alongside Vulkan", output: vulkanOutput, want: []ml.DeviceID{{Library: "Vulkan", ID: "0"}, {Library: "OpenCL", ID: "0"}}},
+		{name: "text OpenCL is not duplicated", output: openclOutput, want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}}},
+		{name: "explicit OpenCL", requested: "opencl", want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}}},
+		{name: "explicit Vulkan", output: vulkanOutput, requested: "vulkan", want: []ml.DeviceID{{Library: "Vulkan", ID: "0"}}},
+		{name: "explicit CPU", requested: "cpu"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_LLM_LIBRARY", tt.requested)
+			devices := parseLlamaServerDevicesWithNative(tt.output, "", []string{"/lib/ollama"}, []nativeProbeDevice{nativeDevice})
+			assertDeviceIDs(t, devices, tt.want)
+			for _, device := range devices {
+				if device.Library == "OpenCL" && (device.Name != nativeDevice.Name || !device.Integrated || device.TotalMemory != nativeDevice.TotalMemory || device.FreeMemory != nativeDevice.FreeMemory) {
+					t.Fatalf("unexpected OpenCL metadata: %#v", device)
+				}
+			}
+		})
+	}
+	for _, field := range []string{"index", "name", "memory"} {
+		t.Run("missing "+field, func(t *testing.T) {
+			t.Setenv("OLLAMA_LLM_LIBRARY", "")
+			device := nativeDevice
+			switch field {
+			case "index":
+				device.IndexMatchesBackend = false
+			case "name":
+				device.Name = ""
+			case "memory":
+				device.TotalMemory = 0
+			}
+			devices := parseLlamaServerDevicesWithNative("", "", nil, []nativeProbeDevice{device})
+			assertDeviceIDs(t, devices, nil)
+		})
+	}
+}
+
 func TestParseLlamaServerDevicesUsesNativeCUDAComputeCapability(t *testing.T) {
 	output := `system_info: n_threads = 4 | CUDA : ARCHS = 750,800 |
 Available devices:

@@ -30,6 +30,8 @@ func ggmlProbeLibraryName(name string) string {
 		return "ROCm"
 	case "vulkan":
 		return "Vulkan"
+	case "opencl":
+		return "OpenCL"
 	case "metal":
 		return "Metal"
 	default:
@@ -78,6 +80,7 @@ func nativeProbeBackendPatterns(dir string) []string {
 			filepath.Join(dir, "ggml-cuda.dll"),
 			filepath.Join(dir, "ggml-hip.dll"),
 			filepath.Join(dir, "ggml-vulkan.dll"),
+			filepath.Join(dir, "ggml-opencl.dll"),
 		}
 	}
 
@@ -85,6 +88,7 @@ func nativeProbeBackendPatterns(dir string) []string {
 		filepath.Join(dir, "libggml-cuda.so"),
 		filepath.Join(dir, "libggml-hip.so"),
 		filepath.Join(dir, "libggml-vulkan.so"),
+		filepath.Join(dir, "libggml-opencl.so"),
 	}
 }
 
