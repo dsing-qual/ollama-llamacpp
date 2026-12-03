@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/ml"
@@ -364,7 +366,9 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		deviceIndex++
 	}
 
-	if len(devices) == 0 {
+	requested := envconfig.LLMLibrary()
+	allowNativeOpenCL := requested == "" || requested == "opencl" || strings.HasPrefix(requested, "mlx_")
+	if allowNativeOpenCL && !slices.ContainsFunc(devices, func(device ml.DeviceInfo) bool { return device.Library == "OpenCL" }) {
 		for _, nativeDevice := range nativeDevices {
 			if normalizeNativeProbeLibrary(nativeDevice.Library) != "OpenCL" ||
 				!nativeDevice.IndexMatchesBackend || nativeDevice.Name == "" || nativeDevice.TotalMemory == 0 {

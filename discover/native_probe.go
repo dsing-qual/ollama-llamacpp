@@ -76,7 +76,12 @@ func discoverNativeDevices(ctx context.Context, llamaServer string, libDirs []st
 		return nil, "", err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, nativeProbeTimeout)
+	timeout := nativeProbeTimeout
+	if runtime.GOOS == "windows" {
+		// DLL and driver initialization can exceed the short native probe timeout.
+		timeout = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	args := []string{"gpu-discover"}

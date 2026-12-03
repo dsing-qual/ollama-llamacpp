@@ -430,6 +430,8 @@ func integratedGPUAllowedByDefault(device ml.DeviceInfo) bool {
 	case "ROCm":
 		_, ok := defaultIntegratedROCmGFXTargets[device.GFXTarget]
 		return ok
+	case "OpenCL":
+		return device.IsAdrenoOpenCL()
 	default:
 		return false
 	}

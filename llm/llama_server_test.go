@@ -2114,6 +2114,38 @@ func TestAppendFlashAttentionArgs(t *testing.T) {
 	}
 }
 
+func TestAppendDeviceArgs(t *testing.T) {
+	adreno := []ml.DeviceInfo{{
+		DeviceID:    ml.DeviceID{Library: "OpenCL", ID: "0"},
+		Name:        "GPUOpenCL",
+		Description: "Adreno(TM) X1-85 GPU",
+	}}
+	cpuOnly := api.DefaultOptions()
+	cpuOnly.NumGPU = 0
+	for _, tt := range []struct {
+		name string
+		opts api.Options
+		gpus []ml.DeviceInfo
+		env  string
+		want []string
+	}{
+		{name: "default Adreno", opts: api.DefaultOptions(), gpus: adreno, want: []string{"base", "--device", "GPUOpenCL"}},
+		{name: "explicit CPU", opts: cpuOnly, gpus: adreno, want: []string{"base"}},
+		{name: "native device override", opts: api.DefaultOptions(), gpus: adreno, env: "Vulkan0", want: []string{"base"}},
+		{name: "no GPU", opts: api.DefaultOptions(), want: []string{"base"}},
+		{name: "other backend", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Name: "CUDA0"}}, want: []string{"base"}},
+		{name: "other OpenCL GPU", opts: api.DefaultOptions(), gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "OpenCL"}, Name: "GPUOpenCL", Description: "Intel UHD Graphics"}}, want: []string{"base"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LLAMA_ARG_DEVICE", tt.env)
+			got := appendDeviceArgs([]string{"base"}, tt.opts, tt.gpus)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendDeviceArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendMainGPUArgs(t *testing.T) {
 	tests := []struct {
 		name string

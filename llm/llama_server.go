@@ -476,6 +476,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-t", strconv.Itoa(launch.opts.NumThread))
 	}
 
+	params = appendDeviceArgs(params, launch.opts, launch.gpus)
 	params = appendMainGPUArgs(params, launch.opts)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
@@ -724,6 +725,17 @@ func appendLoadModeArgs(params []string, opts api.Options, gpus []ml.DeviceInfo)
 		return append(params, "--load-mode", "none")
 	}
 
+	return params
+}
+
+func appendDeviceArgs(params []string, opts api.Options, gpus []ml.DeviceInfo) []string {
+	if opts.NumGPU == 0 || len(gpus) != 1 || os.Getenv("LLAMA_ARG_DEVICE") != "" {
+		return params
+	}
+	gpu := gpus[0]
+	if gpu.IsAdrenoOpenCL() && gpu.Name != "" {
+		return append(params, "--device", gpu.Name)
+	}
 	return params
 }
 

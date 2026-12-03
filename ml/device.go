@@ -214,7 +214,7 @@ func likelyVulkanDuplicate(a, b DeviceInfo) bool {
 	if vulkan.Library != "Vulkan" {
 		return false
 	}
-	if other.Library != "CUDA" && other.Library != "ROCm" {
+	if other.Library != "CUDA" && other.Library != "ROCm" && !other.IsAdrenoOpenCL() {
 		return false
 	}
 	if normalizeDeviceDescription(vulkan.Description) == "" {
@@ -376,9 +376,11 @@ func (d DeviceInfo) AddInitValidation(env map[string]string) {
 	env["GGML_CUDA_INIT"] = "1" // force deep initialization to trigger crash on unsupported GPUs
 }
 
-// PreferredLibrary returns true if this library is preferred over the other input
-// library
-// Used to filter out Vulkan in favor of CUDA or ROCm
+func (d DeviceInfo) IsAdrenoOpenCL() bool {
+	return d.Library == "OpenCL" && strings.Contains(strings.ToLower(d.Description), "adreno")
+}
+
+// PreferredLibrary selects a backend when the same GPU appears in multiple libraries.
 func (d DeviceInfo) PreferredLibrary(other DeviceInfo) bool {
 	// TODO in the future if we find Vulkan is better than ROCm on some devices
 	// that implementation can live here.
@@ -386,7 +388,7 @@ func (d DeviceInfo) PreferredLibrary(other DeviceInfo) bool {
 	if d.Library == "CUDA" || d.Library == "ROCm" {
 		return true
 	}
-	return false
+	return d.IsAdrenoOpenCL() && other.Library == "Vulkan"
 }
 
 func (d DeviceInfo) updateVisibleDevicesEnv(env map[string]string, mustFilter bool) {

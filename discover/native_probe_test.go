@@ -86,6 +86,36 @@ func TestParseLlamaServerDevicesNativeOnlyOpenCL(t *testing.T) {
 	}
 }
 
+func TestParseLlamaServerDevicesMixedOpenCL(t *testing.T) {
+	nativeDevice := nativeProbeDevice{
+		Library:             "OpenCL",
+		Index:               0,
+		IndexMatchesBackend: true,
+		Name:                "GPUOpenCL",
+		Description:         "Qualcomm(R) Adreno(TM) X1-85 GPU",
+		TotalMemory:         16000 * 1024 * 1024,
+		FreeMemory:          15000 * 1024 * 1024,
+	}
+	vulkanOutput := "Available devices:\n  Vulkan0: Qualcomm(R) Adreno(TM) X1-85 GPU (16000 MiB, 15000 MiB free)\n"
+	openclOutput := "  GPUOpenCL: Qualcomm(R) Adreno(TM) X1-85 GPU (16000 MiB, 15000 MiB free)\n"
+	for _, tt := range []struct {
+		name      string
+		output    string
+		requested string
+		want      []ml.DeviceID
+	}{
+		{name: "native OpenCL alongside Vulkan", output: vulkanOutput, want: []ml.DeviceID{{Library: "Vulkan", ID: "0"}, {Library: "OpenCL", ID: "0"}}},
+		{name: "text OpenCL is not duplicated", output: openclOutput, want: []ml.DeviceID{{Library: "OpenCL", ID: "0"}}},
+		{name: "explicit Vulkan", output: vulkanOutput, requested: "vulkan", want: []ml.DeviceID{{Library: "Vulkan", ID: "0"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_LLM_LIBRARY", tt.requested)
+			devices := parseLlamaServerDevicesWithNative(tt.output, "", []string{"/lib/ollama"}, []nativeProbeDevice{nativeDevice})
+			assertDeviceIDs(t, devices, tt.want)
+		})
+	}
+}
+
 func TestParseLlamaServerDevicesUsesNativeCUDAComputeCapability(t *testing.T) {
 	output := `system_info: n_threads = 4 | CUDA : ARCHS = 750,800 |
 Available devices:
